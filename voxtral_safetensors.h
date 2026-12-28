@@ -64,13 +64,16 @@ const void *safetensors_data(const safetensors_file_t *sf, const safetensor_t *t
  * Handles conversion from F16/BF16 */
 float *safetensors_get_f32(const safetensors_file_t *sf, const safetensor_t *t);
 
-/* Get tensor data as raw bf16 array (allocates, caller must free)
- * Only works for BF16 tensors. Returns NULL for other dtypes. */
-uint16_t *safetensors_get_bf16(const safetensors_file_t *sf, const safetensor_t *t);
-
 /* Get direct pointer to bf16 data in mmap'd region (no copy, caller must NOT free)
  * Only works for BF16 tensors. Returns NULL for other dtypes. */
 uint16_t *safetensors_get_bf16_direct(const safetensors_file_t *sf, const safetensor_t *t);
+
+/* Look up a tensor by name and load it. Fails (NULL + message on stderr) if it
+ * is missing or does not have exactly `numel` elements. */
+float *safetensors_load_f32(const safetensors_file_t *sf, const char *name,
+                            int64_t numel);
+uint16_t *safetensors_load_bf16_direct(const safetensors_file_t *sf,
+                                       const char *name, int64_t numel);
 
 /* Check if tensor is stored in bf16 format */
 int safetensor_is_bf16(const safetensor_t *t);

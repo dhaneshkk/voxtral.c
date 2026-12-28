@@ -13,6 +13,9 @@ make mps       # Apple Silicon (fastest)
 make blas      # CPU with BLAS (Accelerate on macOS, OpenBLAS on Linux)
 make clean
 
+# Fast tests, no model needed (tiny random model, mocked decoder, sanitizers)
+make check
+
 # Test (slow — needs fast Apple Silicon GPU, ~2 min on M3/M4 Max)
 make test
 
@@ -54,6 +57,7 @@ voxtral_mic_macos.c         - macOS mic capture (AudioQueue)
 voxtral_metal.m/.h          - Metal GPU backend
 voxtral_shaders.metal       - Metal compute shaders
 python_simple_implementation.py - Self-contained Python reference
+tests/                      - Tests that don't need the model (make check)
 MODEL.md                    - Architecture & weight format reference
 vllm/                       - Upstream vLLM clone (official reference)
 ```
@@ -63,7 +67,13 @@ vllm/                       - Upstream vLLM clone (official reference)
 The encoder uses an incremental KV cache (same as the decoder). Audio is processed
 in chunks: conv stem tail buffers handle boundary correctness, and the encoder
 transformer only processes new positions against cached K/V. Rolling compaction
-at window=750 keeps memory bounded.
+at window=750 keeps memory bounded. Each encoder pass takes at most
+`VOX_ENC_MAX_CHUNK` (256) new positions, so window + chunk always fits the fixed-size
+Metal KV cache, whatever the amount of audio fed or the processing interval.
+
+The decoder is restarted on EOS before the end of the audio, and on live streams when
+its KV cache gets large: see `stream_restart_decoder()`. Pending audio is never dropped.
+Only stall recovery on live streams (`stream_reset_full_state()`) drops audio.
 
 `vox_set_processing_interval(s, seconds)` controls how often the encoder triggers.
 Default: 2.0s. Lower = more responsive (higher GPU overhead), higher = more efficient

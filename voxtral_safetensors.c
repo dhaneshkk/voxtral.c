@@ -27,6 +27,7 @@ static int parse_string(const char **p, char *out, size_t max_len) {
     while (**p && **p != '"' && i < max_len - 1) {
         if (**p == '\\') {
             (*p)++;
+            if (**p == '\0') return -1; /* truncated escape */
             if (**p == 'n') out[i++] = '\n';
             else if (**p == 't') out[i++] = '\t';
             else if (**p == 'r') out[i++] = '\r';
@@ -308,6 +309,8 @@ const void *safetensors_data(const safetensors_file_t *sf, const safetensor_t *t
 int64_t safetensor_numel(const safetensor_t *t) {
     int64_t n = 1;
     for (int i = 0; i < t->ndim; i++) {
+        if (t->shape[i] <= 0) return 0;
+        if (n > INT64_MAX / 8 / t->shape[i]) return 0; /* byte size would overflow */
         n *= t->shape[i];
     }
     return n;
@@ -400,32 +403,43 @@ int safetensor_is_bf16(const safetensor_t *t) {
     return t && t->dtype == DTYPE_BF16;
 }
 
-uint16_t *safetensors_get_bf16(const safetensors_file_t *sf, const safetensor_t *t) {
-    if (!sf || !t) return NULL;
-
-    if (t->dtype != DTYPE_BF16) {
-        fprintf(stderr, "safetensors_get_bf16: tensor is not BF16 (dtype=%d)\n", t->dtype);
-        return NULL;
-    }
-
-    int64_t n = safetensor_numel(t);
-    if (n <= 0) return NULL;
-
-    const void *data = safetensors_data(sf, t);
-    if (!data) return NULL;
-
-    uint16_t *out = (uint16_t *)malloc(n * sizeof(uint16_t));
-    if (!out) return NULL;
-
-    memcpy(out, data, n * sizeof(uint16_t));
-    return out;
-}
-
 uint16_t *safetensors_get_bf16_direct(const safetensors_file_t *sf, const safetensor_t *t) {
     if (!sf || !t) return NULL;
     if (t->dtype != DTYPE_BF16) return NULL;
-    if ((size_t)safetensor_numel(t) * 2 > t->data_size) return NULL;
+    int64_t n = safetensor_numel(t);
+    if (n <= 0 || (size_t)n * 2 > t->data_size) return NULL;
     return (uint16_t *)safetensors_data(sf, t);
+}
+
+/* Find a tensor and check it has exactly the element count the model code will
+ * read. The kernels use compile-time dimensions, so a mismatch would otherwise
+ * become an out-of-bounds read during inference. */
+static const safetensor_t *find_checked(const safetensors_file_t *sf,
+                                        const char *name, int64_t numel) {
+    const safetensor_t *t = safetensors_find(sf, name);
+    if (!t) {
+        fprintf(stderr, "safetensors: weight not found: %s\n", name);
+        return NULL;
+    }
+    int64_t n = safetensor_numel(t);
+    if (n != numel) {
+        fprintf(stderr, "safetensors: %s has %lld elements, expected %lld\n",
+                name, (long long)n, (long long)numel);
+        return NULL;
+    }
+    return t;
+}
+
+float *safetensors_load_f32(const safetensors_file_t *sf, const char *name,
+                            int64_t numel) {
+    const safetensor_t *t = find_checked(sf, name, numel);
+    return t ? safetensors_get_f32(sf, t) : NULL;
+}
+
+uint16_t *safetensors_load_bf16_direct(const safetensors_file_t *sf,
+                                       const char *name, int64_t numel) {
+    const safetensor_t *t = find_checked(sf, name, numel);
+    return t ? safetensors_get_bf16_direct(sf, t) : NULL;
 }
 
 void safetensor_print(const safetensor_t *t) {

@@ -248,6 +248,12 @@ Algorithm:
    - logits → next token (greedy, temperature=0.0)
    - stop on EOS
 
+EOS before the end of the real audio is handled differently from the reference, which
+stops there and drops the rest of the file: the C implementation starts a new decoder
+context. Its prompt has the same layout, with the 32 left-pad adapter tokens saved at
+stream start, followed by the `n_delay + 1` tokens from the first audio position whose
+text was not emitted yet.
+
 The offline right-padding provides extra audio-token budget so the model can finish
 emitting text and produce EOS within the audio span.
 

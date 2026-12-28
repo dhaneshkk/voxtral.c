@@ -58,9 +58,9 @@ This requires just PyTorch and a few standard libraries.
 - **Streaming C API**: Feed audio incrementally, get token strings back as they become available.
 - **Memory-mapped weights**: BF16 weights are mmap'd directly from safetensors, loading is near-instant.
 - **Live microphone input**: `--from-mic` captures and transcribes from the default microphone (macOS) with automatic silence detection.
-- **WAV input**: Supports 16-bit PCM WAV files at any sample rate (auto-resampled to 16kHz).
+- **WAV input**: Supports 16-bit PCM WAV files at any sample rate (auto-resampled to 16kHz with a low-pass filter).
 - **Chunked encoder**: Processes audio in overlapping chunks, bounding memory regardless of length.
-- **Rolling KV cache**: Decoder KV cache is automatically compacted when it exceeds the sliding window (8192 positions), capping memory usage and allowing unlimited-length audio.
+- **Rolling KV cache**: Decoder KV cache is automatically compacted when it exceeds the sliding window (8192 positions), capping memory usage and allowing unlimited-length audio. Live streams (`--stdin`, `--from-mic`) instead restart the decoder about every 160 seconds, to keep decoding real-time. The restart rewinds over the audio not yet transcribed.
 
 ## Usage
 
@@ -295,6 +295,8 @@ sudo dnf install openblas-devel
 Other targets:
 ```bash
 make clean      # Clean build artifacts
+make check      # Fast tests that don't need the model
+make test       # Regression test with the real model
 make info       # Show available backends for this platform
 make inspect    # Build safetensors weight inspector
 ```

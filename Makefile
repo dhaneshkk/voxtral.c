@@ -18,7 +18,7 @@ TARGET = voxtral
 # Debug build flags
 DEBUG_CFLAGS = -Wall -Wextra -g -O0 -DDEBUG -fsanitize=address
 
-.PHONY: all clean debug info help blas mps inspect test
+.PHONY: all clean debug info help blas mps inspect test check
 
 # Default: show available targets
 all: help
@@ -36,6 +36,7 @@ endif
 	@echo ""
 	@echo "Other targets:"
 	@echo "  make test     - Run regression tests (slow, needs fast GPU)"
+	@echo "  make check    - Run fast tests that don't need the model"
 	@echo "  make clean    - Remove build artifacts"
 	@echo "  make inspect  - Build safetensors weight inspector"
 	@echo "  make info     - Show build configuration"
@@ -47,13 +48,15 @@ endif
 # =============================================================================
 ifeq ($(UNAME_S),Darwin)
 SRCS += voxtral_mic_macos.c
-blas: CFLAGS = $(CFLAGS_BASE) -DUSE_BLAS -DACCELERATE_NEW_LAPACK
-blas: LDFLAGS += -framework Accelerate -framework AudioToolbox -framework CoreFoundation
+BLAS_CFLAGS = -DUSE_BLAS -DACCELERATE_NEW_LAPACK
+BLAS_LDFLAGS = -framework Accelerate -framework AudioToolbox -framework CoreFoundation
 else
-blas: CFLAGS = $(CFLAGS_BASE) -DUSE_BLAS -DUSE_OPENBLAS -I/usr/include/openblas
-blas: LDFLAGS += -lopenblas
+BLAS_CFLAGS = -DUSE_BLAS -DUSE_OPENBLAS -I/usr/include/openblas
+BLAS_LDFLAGS = -lopenblas
 SRCS += voxtral_mic_macos.c
 endif
+blas: CFLAGS = $(CFLAGS_BASE) $(BLAS_CFLAGS)
+blas: LDFLAGS += $(BLAS_LDFLAGS)
 blas: clean $(TARGET)
 	@echo ""
 	@echo "Built with BLAS backend"
@@ -105,8 +108,8 @@ $(TARGET): $(OBJS) main.o
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # Debug build
-debug: CFLAGS = $(DEBUG_CFLAGS)
-debug: LDFLAGS += -fsanitize=address
+debug: CFLAGS = $(DEBUG_CFLAGS) $(BLAS_CFLAGS)
+debug: LDFLAGS += $(BLAS_LDFLAGS) -fsanitize=address
 debug: clean $(TARGET)
 
 # =============================================================================
@@ -122,11 +125,20 @@ inspect: inspect_weights.o voxtral_safetensors.o
 test:
 	@./runtest.sh
 
+# Fast tests on a tiny random model (see tests/test_stream.c), no download needed.
+# voxtral.c is included by test_stream.c, which mocks the decoder.
+CHECK_CFLAGS = -Wall -Wextra -g -O2 -fsanitize=address,undefined -fno-sanitize-recover=undefined $(BLAS_CFLAGS) -I.
+check:
+	$(CC) $(CHECK_CFLAGS) -DVOX_TINY_MODEL -o tests/test_stream tests/test_stream.c voxtral_kernels.c voxtral_audio.c voxtral_encoder.c voxtral_decoder.c voxtral_tokenizer.c voxtral_safetensors.c $(LDFLAGS) $(BLAS_LDFLAGS)
+	$(CC) $(CFLAGS_BASE) -I. -o tests/test_audio tests/test_audio.c voxtral_audio.c $(LDFLAGS)
+	./tests/test_audio
+	./tests/test_stream
+
 # =============================================================================
 # Utilities
 # =============================================================================
 clean:
-	rm -f $(OBJS) *.mps.o voxtral_metal.o main.o inspect_weights.o $(TARGET) inspect_weights
+	rm -f $(OBJS) *.mps.o voxtral_metal.o main.o inspect_weights.o $(TARGET) inspect_weights tests/test_stream tests/test_audio
 	rm -f voxtral_shaders_source.h
 
 info:
