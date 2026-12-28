@@ -37,7 +37,10 @@ for file in "${FILES[@]}"; do
         echo "  [skip] ${file} (already exists)"
     else
         echo "  [download] ${file}..."
-        curl -L -o "${dest}" "${BASE_URL}/${file}" --progress-bar
+        # Download to a temporary name, so that an interrupted or failed download
+        # is never taken for a complete file. Running again resumes it.
+        curl -fL -C - -o "${dest}.part" "${BASE_URL}/${file}" --progress-bar
+        mv "${dest}.part" "${dest}"
         echo "  [done] ${file}"
     fi
 done

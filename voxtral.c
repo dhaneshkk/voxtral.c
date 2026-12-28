@@ -90,20 +90,13 @@ extern int vox_decoder_load(vox_decoder_t *dec, safetensors_file_t *sf);
  * Adapter Weight Loading
  * ======================================================================== */
 
-static uint16_t *load_bf16_direct(safetensors_file_t *sf, const char *name) {
-    const safetensor_t *t = safetensors_find(sf, name);
-    if (!t) {
-        fprintf(stderr, "adapter: weight not found: %s\n", name);
-        return NULL;
-    }
-    return safetensors_get_bf16_direct(sf, t);
-}
-
 static int vox_adapter_load(vox_adapter_t *adapter, safetensors_file_t *sf) {
-    adapter->linear0_weight_bf16 = load_bf16_direct(sf,
-        "mm_streams_embeddings.embedding_module.audio_language_projection.0.weight");
-    adapter->linear1_weight_bf16 = load_bf16_direct(sf,
-        "mm_streams_embeddings.embedding_module.audio_language_projection.2.weight");
+    adapter->linear0_weight_bf16 = safetensors_load_bf16_direct(sf,
+        "mm_streams_embeddings.embedding_module.audio_language_projection.0.weight",
+        VOX_DEC_DIM * VOX_ENC_DIM * VOX_DOWNSAMPLE);
+    adapter->linear1_weight_bf16 = safetensors_load_bf16_direct(sf,
+        "mm_streams_embeddings.embedding_module.audio_language_projection.2.weight",
+        VOX_DEC_DIM * VOX_DEC_DIM);
 
     if (!adapter->linear0_weight_bf16 || !adapter->linear1_weight_bf16) return -1;
     return 0;
@@ -242,7 +235,7 @@ vox_ctx_t *vox_load(const char *model_dir) {
                     ctx->kv_cache_fp16 ? "fp16" : "fp32");
 
         /* Pre-allocate encoder KV cache (shared GPU memory for monolithic step) */
-        vox_encoder_kv_cache_preallocate(ctx, VOX_ENC_WINDOW + 256);
+        vox_encoder_kv_cache_preallocate(ctx, VOX_ENC_WINDOW + VOX_ENC_MAX_CHUNK);
 
         if (vox_verbose >= 1)
             fprintf(stderr, "Metal GPU: %.1f MB\n",
@@ -364,8 +357,16 @@ void vox_free(vox_ctx_t *ctx) {
 #define TOKEN_STREAMING_PAD 32
 #define TOKEN_TEXT_MIN     1000
 
+/* Tokens of silence placed before the audio; they fill the decoder prompt. */
+#define LEFT_PAD_TOKENS    32
+
 #define RAW_AUDIO_LENGTH_PER_TOK 1280
 #define OFFLINE_STREAMING_BUFFER_TOKENS 10
+
+/* Max mel frames per encoder pass. The conv stem halves the frame rate, so this
+ * is at most VOX_ENC_MAX_CHUNK encoder positions: together with the attention
+ * window they always fit the fixed-size Metal KV cache. */
+#define STREAM_MAX_CHUNK_MEL  (VOX_ENC_MAX_CHUNK * 2)
 
 /* First chunk minimum mel frames (enough for 39 prompt adapter tokens) */
 #define STREAM_FIRST_CHUNK_MIN_MEL  312
@@ -417,6 +418,8 @@ struct vox_stream {
     /* Incremental mel */
     vox_mel_ctx_t *mel_ctx;
     int64_t real_samples_fed;
+    int64_t stream_samples;     /* samples since stream (re)start, flush padding included */
+    int64_t audio_end;          /* value of stream_samples after the last real sample */
 
     /* Encoder chunk tracking */
     int mel_cursor;
@@ -437,9 +440,11 @@ struct vox_stream {
     int total_adapter;      /* total logical tokens produced */
     int adapter_cap;
     int adapter_pos_offset; /* logical offset from compactions */
+    float *silence_adapter; /* [LEFT_PAD_TOKENS, 3072] left-pad tokens, reused by restarts */
 
     /* Decoder state */
     int decoder_started;
+    int decoder_restarted; /* next prompt uses silence_adapter as left pad */
     int gen_pos;        /* next adapter position for generation */
     int prev_token;
     int eos_seen;
@@ -600,13 +605,14 @@ static float *stream_conv_stem(vox_stream_t *s, const float *mel_new,
                    (size_t)conv0_new_len * sizeof(float));
         free(conv0_full);
 
-        /* Update mel_tail */
-        int ts = n_new_mel >= 2 ? n_new_mel - 2 : 0;
-        int tc = n_new_mel >= 2 ? 2 : n_new_mel;
-        memset(s->mel_tail, 0, (size_t)VOX_MEL_BINS * 2 * sizeof(float));
-        for (int f = 0; f < tc; f++)
-            for (int m = 0; m < VOX_MEL_BINS; m++)
-                s->mel_tail[m * 2 + (2 - tc + f)] = mel_new[(ts + f) * VOX_MEL_BINS + m];
+        /* Update mel_tail with the last 2 frames of old tail + new mel (a chunk
+         * can be a single frame, in this case one old frame is still needed) */
+        for (int m = 0; m < VOX_MEL_BINS; m++) {
+            float prev = s->mel_tail[m * 2 + 1];
+            s->mel_tail[m * 2 + 0] = (n_new_mel >= 2) ?
+                mel_new[(size_t)(n_new_mel - 2) * VOX_MEL_BINS + m] : prev;
+            s->mel_tail[m * 2 + 1] = mel_new[(size_t)(n_new_mel - 1) * VOX_MEL_BINS + m];
+        }
     }
 
     /* === Phase 2: Stride alignment — ensure even count for conv1 === */
@@ -716,7 +722,8 @@ static float *stream_conv_stem(vox_stream_t *s, const float *mel_new,
 
 /* Compact adapter buffer: discard tokens the decoder has already consumed */
 static void stream_adapter_compact(vox_stream_t *s) {
-    int consumed = s->gen_pos - s->adapter_pos_offset;
+    /* Keep the tokens that stream_restart_decoder() may rewind over. */
+    int consumed = s->gen_pos - (s->ctx->delay_tokens + 1) - s->adapter_pos_offset;
     if (consumed <= 0) return;
 
     int dim = VOX_DEC_DIM;
@@ -730,6 +737,36 @@ static void stream_adapter_compact(vox_stream_t *s) {
     s->adapter_pos_offset += consumed;
 }
 
+/* Restart the decoder on the audio that is still to be transcribed. Encoder state
+ * and pending adapter tokens are kept; the new prompt is built from the saved
+ * left-pad silence plus the next delay_tokens + 1 audio tokens, which is the same
+ * layout used at stream start.
+ *
+ * Text lags audio by delay_tokens, so audio inside that window was heard but not
+ * yet written: rewind over it (EOS also took the place of one more token). Skip
+ * the rewind if the previous restart gave no text: this makes restarts always
+ * move forward, and faster on silence. */
+static void stream_restart_decoder(vox_stream_t *s) {
+    if (s->text_since_restart || !s->decoder_restarted)
+        s->gen_pos -= s->ctx->delay_tokens + (s->eos_seen ? 1 : 0);
+
+    s->ctx->kv_cache_len = 0;
+    s->ctx->kv_pos_offset = 0;
+    s->decoder_started = 0;
+    s->decoder_restarted = 1;
+    s->prev_token = TOKEN_BOS;
+    s->eos_seen = 0;
+    s->nontext_streak = 0;
+    s->text_since_restart = 0;
+}
+
+/* True if there is real audio (not flush padding) the decoder did not consume. */
+static int stream_audio_pending(const vox_stream_t *s) {
+    int64_t end = LEFT_PAD_TOKENS +
+        (s->audio_end + RAW_AUDIO_LENGTH_PER_TOK - 1) / RAW_AUDIO_LENGTH_PER_TOK;
+    return s->gen_pos < end;
+}
+
 /* Reset decoder-side streaming state (hard reset: drop adapter backlog/context). */
 static void stream_reset_decoder_state(vox_stream_t *s) {
     if (!s) return;
@@ -741,9 +778,9 @@ static void stream_reset_decoder_state(vox_stream_t *s) {
     s->adapter_pos_offset = 0;
     s->gen_pos = 0;
     s->decoder_started = 0;
+    s->decoder_restarted = 0;
     s->prev_token = TOKEN_BOS;
     s->eos_seen = 0;
-    s->n_generated = 0;
     s->nontext_streak = 0;
     s->text_since_restart = 0;
     s->waiting_prompt = 0;
@@ -753,12 +790,14 @@ static void stream_reset_decoder_state(vox_stream_t *s) {
 static int stream_reset_full_state(vox_stream_t *s) {
     if (!s) return -1;
 
-    vox_mel_ctx_t *new_mel = vox_mel_ctx_init(32 * RAW_AUDIO_LENGTH_PER_TOK);
+    vox_mel_ctx_t *new_mel = vox_mel_ctx_init(LEFT_PAD_TOKENS * RAW_AUDIO_LENGTH_PER_TOK);
     if (!new_mel) return -1;
 
     vox_mel_free(s->mel_ctx);
     s->mel_ctx = new_mel;
     s->mel_cursor = 0;
+    s->stream_samples = 0;
+    s->audio_end = 0;
 
     s->conv_stem_initialized = 0;
     s->conv0_residual_count = 0;
@@ -779,35 +818,22 @@ static int stream_reset_full_state(vox_stream_t *s) {
     return 0;
 }
 
-/* Run encoder incrementally on available mel, append adapter tokens */
-static void stream_run_encoder(vox_stream_t *s) {
-    int mel_frames = 0;
-    int mel_offset = vox_mel_frame_offset(s->mel_ctx);
-    float *mel_data = vox_mel_data(s->mel_ctx, &mel_frames);
-    int total_mel = mel_offset + mel_frames;
+/* Run the encoder on the next new_mel frames, append adapter tokens.
+ * Returns 0 on success, -1 on error. */
+static int stream_encode_chunk(vox_stream_t *s, const float *mel, int new_mel) {
     int dim = VOX_DEC_DIM;
-
-    if (s->mel_cursor < mel_offset) s->mel_cursor = mel_offset;
-    int mel_start = s->mel_cursor - mel_offset;
-    int new_mel = total_mel - s->mel_cursor;
-    int need_mel = (!s->conv_stem_initialized) ? STREAM_FIRST_CHUNK_MIN_MEL : s->min_new_mel;
-
-    if (new_mel < need_mel && !s->finished) return;
-    if (new_mel <= 0) return;
 
     struct timeval t0, t1;
     gettimeofday(&t0, NULL);
 
     /* 1. Run incremental conv stem on new mel -> post-conv positions */
     int conv_out_len = 0;
-    float *conv_out = stream_conv_stem(s, mel_data + (size_t)mel_start * VOX_MEL_BINS,
-                                        new_mel, &conv_out_len);
-    s->mel_cursor = total_mel;
+    float *conv_out = stream_conv_stem(s, mel, new_mel, &conv_out_len);
+    s->mel_cursor += new_mel;
 
     if (!conv_out || conv_out_len <= 0) {
         free(conv_out);
-        vox_mel_discard_before(s->mel_ctx, s->mel_cursor);
-        return;
+        return 0; /* not enough frames for a new position yet */
     }
 
     /* 2. Run incremental encoder transformer with KV cache */
@@ -817,8 +843,7 @@ static void stream_run_encoder(vox_stream_t *s) {
 
     if (!enc_out || enc_out_len <= 0) {
         free(enc_out);
-        vox_mel_discard_before(s->mel_ctx, s->mel_cursor);
-        return;
+        return -1;
     }
 
     /* 3. Combine with residual, align to 4x for downsample */
@@ -827,24 +852,16 @@ static void stream_run_encoder(vox_stream_t *s) {
     int leftover = total_enc - usable;
 
     if (usable > 0) {
-        /* Build a combined buffer: residual + new encoder output */
+        /* Build a combined buffer: residual + new encoder output. The residual is
+         * at most 3 positions, so here it is always used up. */
+        int from_residual = s->enc_residual_count;
         float *combined = (float *)malloc((size_t)usable * VOX_ENC_DIM * sizeof(float));
-        int pos = 0;
-
-        /* Copy residual positions first */
-        if (s->enc_residual_count > 0 && s->enc_residual) {
-            int from_residual = s->enc_residual_count;
-            if (from_residual > usable) from_residual = usable;
-            memcpy(combined, s->enc_residual, (size_t)from_residual * VOX_ENC_DIM * sizeof(float));
-            pos = from_residual;
-        }
-
-        /* Copy from new encoder output */
-        int from_enc = usable - pos;
-        if (from_enc > 0) {
-            memcpy(combined + (size_t)pos * VOX_ENC_DIM,
-                   enc_out, (size_t)from_enc * VOX_ENC_DIM * sizeof(float));
-        }
+        if (!combined) { free(enc_out); return -1; }
+        if (from_residual > 0)
+            memcpy(combined, s->enc_residual,
+                   (size_t)from_residual * VOX_ENC_DIM * sizeof(float));
+        memcpy(combined + (size_t)from_residual * VOX_ENC_DIM, enc_out,
+               (size_t)(usable - from_residual) * VOX_ENC_DIM * sizeof(float));
 
         /* Run adapter on usable positions */
         int chunk_tokens = 0;
@@ -862,8 +879,7 @@ static void stream_run_encoder(vox_stream_t *s) {
                 if (!tmp) {
                     free(adapter_chunk);
                     free(enc_out);
-                    vox_mel_discard_before(s->mel_ctx, s->mel_cursor);
-                    return;
+                    return -1;
                 }
                 s->adapter_buf = tmp;
                 s->adapter_cap = new_cap;
@@ -877,15 +893,17 @@ static void stream_run_encoder(vox_stream_t *s) {
         }
     }
 
-    /* 4. Save leftover encoder positions to residual */
+    /* 4. Save leftover encoder positions to residual. If nothing was usable, the
+     * new positions are appended to the ones already there. */
     if (leftover > 0) {
         if (!s->enc_residual)
             s->enc_residual = (float *)malloc(3 * VOX_ENC_DIM * sizeof(float));
-        /* The leftover comes from the end of enc_out (after what we used from enc_out) */
-        int enc_used = usable - s->enc_residual_count;
-        if (enc_used < 0) enc_used = 0;
-        memcpy(s->enc_residual, enc_out + (size_t)enc_used * VOX_ENC_DIM,
-               (size_t)leftover * VOX_ENC_DIM * sizeof(float));
+        if (!s->enc_residual) { free(enc_out); return -1; }
+        int kept = (usable == 0) ? s->enc_residual_count : 0;
+        int n_new = leftover - kept;
+        memcpy(s->enc_residual + (size_t)kept * VOX_ENC_DIM,
+               enc_out + (size_t)(enc_out_len - n_new) * VOX_ENC_DIM,
+               (size_t)n_new * VOX_ENC_DIM * sizeof(float));
     }
     s->enc_residual_count = leftover;
 
@@ -903,7 +921,31 @@ static void stream_run_encoder(vox_stream_t *s) {
         fprintf(stderr, "  Encoder inc: %d mel -> %d conv -> %d usable (total adapter: %d, residual: %d)\n",
                 new_mel, conv_out_len, usable, s->total_adapter, leftover);
 
+    return 0;
+}
+
+/* Run encoder incrementally on available mel, in passes of bounded size.
+ * Returns 0 on success, -1 on error. */
+static int stream_run_encoder(vox_stream_t *s) {
+    int mel_frames = 0;
+    int mel_offset = vox_mel_frame_offset(s->mel_ctx);
+    float *mel_data = vox_mel_data(s->mel_ctx, &mel_frames);
+    int total_mel = mel_offset + mel_frames;
+
+    if (s->mel_cursor < mel_offset) s->mel_cursor = mel_offset;
+    int need_mel = (!s->conv_stem_initialized) ? STREAM_FIRST_CHUNK_MIN_MEL : s->min_new_mel;
+    if (total_mel - s->mel_cursor < need_mel && !s->finished) return 0;
+
+    int err = 0;
+    while (!err && s->mel_cursor < total_mel) {
+        int n = total_mel - s->mel_cursor;
+        if (n > STREAM_MAX_CHUNK_MEL) n = STREAM_MAX_CHUNK_MEL;
+        err = stream_encode_chunk(s, mel_data +
+            (size_t)(s->mel_cursor - mel_offset) * VOX_MEL_BINS, n);
+    }
+    if (err) fprintf(stderr, "vox_stream: encoder failed, audio lost\n");
     vox_mel_discard_before(s->mel_ctx, s->mel_cursor);
+    return err;
 }
 
 /* Build alternatives array from logits. alts[0]=best (already decoded as best_token).
@@ -965,35 +1007,48 @@ static void stream_fill_alts(vox_stream_t *s, int best_token,
     }
 }
 
-/* Run decoder: prefill if needed, then generate tokens while adapter available */
-static void stream_run_decoder(vox_stream_t *s) {
+/* One decoder pass: prefill if needed, generate tokens while adapter tokens are
+ * available, then restart the decoder if needed. Returns 1 if it was restarted
+ * and there may be more audio to decode, otherwise 0. */
+static int stream_decode_pass(vox_stream_t *s) {
     struct timeval t0, t1;
     int dim = VOX_DEC_DIM;
-    int prompt_len = 1 + 32 + s->ctx->delay_tokens;
+    int prompt_len = 1 + LEFT_PAD_TOKENS + s->ctx->delay_tokens;
     uint16_t *tok_emb_bf16 = s->ctx->decoder.tok_embeddings_bf16;
 
-    /* Prefill when current adapter can cover the prompt. */
-    int cur_adapter = s->total_adapter - s->adapter_pos_offset;
-    if (!s->decoder_started && cur_adapter < prompt_len) {
+    /* Prefill when the pending adapter tokens can cover the prompt. After a restart
+     * its left pad comes from the saved silence instead. */
+    int from_silence = s->decoder_restarted ? LEFT_PAD_TOKENS : 0;
+    int from_adapter = prompt_len - from_silence;
+    int cur_adapter = s->total_adapter - s->gen_pos;
+    if (!s->decoder_started && cur_adapter < from_adapter) {
         if (vox_monitor && !s->waiting_prompt) {
             /* ⌛ = waiting for enough adapter tokens to prefill prompt */
             fprintf(stderr, "\xe2\x8c\x9b");
             fflush(stderr);
             s->waiting_prompt = 1;
         }
-        return;
+        return 0;
     }
-    if (!s->decoder_started && cur_adapter >= prompt_len) {
+    if (!s->decoder_started) {
         s->waiting_prompt = 0;
         gettimeofday(&t0, NULL);
 
         float *prompt_embeds = (float *)malloc((size_t)prompt_len * dim * sizeof(float));
-        if (!prompt_embeds) return;
+        if (!prompt_embeds) return 0;
+
+        const float *pending = s->adapter_buf +
+            (size_t)(s->gen_pos - s->adapter_pos_offset) * dim;
+        if (!s->decoder_restarted)
+            memcpy(s->silence_adapter, pending,
+                   (size_t)LEFT_PAD_TOKENS * dim * sizeof(float));
 
         for (int i = 0; i < prompt_len; i++) {
             int tok = (i == 0) ? TOKEN_BOS : TOKEN_STREAMING_PAD;
             tok_embed_bf16_to_f32(s->tok_tmp, tok_emb_bf16, tok, dim);
-            const float *a = s->adapter_buf + (size_t)i * dim;
+            const float *a = (i < from_silence) ?
+                s->silence_adapter + (size_t)i * dim :
+                pending + (size_t)(i - from_silence) * dim;
             float *dst = prompt_embeds + (size_t)i * dim;
             for (int j = 0; j < dim; j++) dst[j] = a[j] + s->tok_tmp[j];
         }
@@ -1030,7 +1085,7 @@ static void stream_run_decoder(vox_stream_t *s) {
         }
         if (s->prev_token == TOKEN_EOS) s->eos_seen = 1;
 
-        s->gen_pos = s->adapter_pos_offset + prompt_len;
+        s->gen_pos += from_adapter;
         s->decoder_started = 1;
 
         gettimeofday(&t1, NULL);
@@ -1053,7 +1108,8 @@ static void stream_run_decoder(vox_stream_t *s) {
         int control_steps = 0;
         int invalid_steps = 0;
         int eos_step = 0;
-        while (s->gen_pos < s->total_adapter) {
+        while (s->gen_pos < s->total_adapter &&
+               !(s->continuous && s->ctx->kv_cache_len > STREAM_MAX_DECODE_KV)) {
             tok_embed_bf16_to_f32(s->tok_tmp, tok_emb_bf16, s->prev_token, dim);
             int phys_pos = s->gen_pos - s->adapter_pos_offset;
             const float *a = s->adapter_buf + (size_t)phys_pos * dim;
@@ -1134,18 +1190,19 @@ static void stream_run_decoder(vox_stream_t *s) {
     /* Reclaim adapter buffer space for tokens the decoder has consumed */
     stream_adapter_compact(s);
 
-    /* Restart decoder on live (non-finished) streams when:
-     * - EOS: model decided the segment is done
+    /* Restart the decoder when:
+     * - EOS before the end of the audio: the model thinks the segment is done
+     * And, on live streams, also when:
      * - KV cache too large: bounds attention cost to keep real-time pace
      * - non-text/invalid streak: catches decoder loops on control tokens
      * - no decoder progress despite advancing audio: catches malformed state */
     int need_restart = 0;
     int full_reset = 0;
-    if (s->continuous) {
-        if (s->eos_seen)
-            need_restart = 1;
-        else if (s->decoder_started &&
-                 s->ctx->kv_cache_len > STREAM_MAX_DECODE_KV)
+    if (s->eos_seen && stream_audio_pending(s))
+        need_restart = 1;
+    else if (s->continuous) {
+        if (s->decoder_started && !s->eos_seen &&
+            s->ctx->kv_cache_len > STREAM_MAX_DECODE_KV)
             need_restart = 2;
         else if (s->decoder_started &&
                  s->nontext_streak >= STREAM_MAX_NON_TEXT_STREAK)
@@ -1158,8 +1215,12 @@ static void stream_run_decoder(vox_stream_t *s) {
     if (need_restart) {
         if (s->text_since_restart) s->empty_restarts = 0;
         else s->empty_restarts++;
-        if (need_restart >= 2 ||
-            s->empty_restarts >= STREAM_EMPTY_RESTARTS_FOR_FULL_RESET)
+        /* A full reset drops the pending audio, so after empty restarts wait for
+         * the decoder to go through all it can. */
+        if (need_restart >= 3 ||
+            (s->continuous &&
+             s->empty_restarts >= STREAM_EMPTY_RESTARTS_FOR_FULL_RESET &&
+             s->total_adapter - s->gen_pos <= s->ctx->delay_tokens))
             full_reset = 1;
 
         if (vox_monitor) {
@@ -1181,10 +1242,17 @@ static void stream_run_decoder(vox_stream_t *s) {
             }
             s->empty_restarts = 0;
         } else {
-            stream_reset_decoder_state(s);
+            stream_restart_decoder(s);
         }
         s->last_decode_sample = s->real_samples_fed;
     }
+    return need_restart && !full_reset;
+}
+
+/* Decode all the available audio. Restarts always move forward (see
+ * stream_restart_decoder), so this terminates. */
+static void stream_run_decoder(vox_stream_t *s) {
+    while (stream_decode_pass(s));
 }
 
 vox_stream_t *vox_stream_init(vox_ctx_t *ctx) {
@@ -1200,7 +1268,7 @@ vox_stream_t *vox_stream_init(vox_ctx_t *ctx) {
     if (!s->tokenizer) { free(s); return NULL; }
 
     /* Initialize incremental mel with 32 left-pad tokens of silence */
-    s->mel_ctx = vox_mel_ctx_init(32 * RAW_AUDIO_LENGTH_PER_TOK);
+    s->mel_ctx = vox_mel_ctx_init(LEFT_PAD_TOKENS * RAW_AUDIO_LENGTH_PER_TOK);
     if (!s->mel_ctx) {
         vox_tokenizer_free(s->tokenizer);
         free(s);
@@ -1218,7 +1286,10 @@ vox_stream_t *vox_stream_init(vox_ctx_t *ctx) {
     s->step_embed = (float *)malloc(dim * sizeof(float));
     s->tok_tmp = (float *)malloc(dim * sizeof(float));
 
-    if (!s->token_queue || !s->logits || !s->step_embed || !s->tok_tmp) {
+    s->silence_adapter = (float *)malloc((size_t)LEFT_PAD_TOKENS * dim * sizeof(float));
+
+    if (!s->token_queue || !s->logits || !s->step_embed || !s->tok_tmp ||
+        !s->silence_adapter) {
         vox_stream_free(s);
         return NULL;
     }
@@ -1238,17 +1309,19 @@ int vox_stream_feed(vox_stream_t *s, const float *samples, int n_samples) {
 
     vox_mel_feed(s->mel_ctx, samples, n_samples);
     s->real_samples_fed += n_samples;
+    s->stream_samples += n_samples;
+    s->audio_end = s->stream_samples;
 
-    stream_run_encoder(s);
+    int err = stream_run_encoder(s);
     stream_run_decoder(s);
-    return 0;
+    return err;
 }
 
 int vox_stream_finish(vox_stream_t *s) {
     if (!s || s->finished) return -1;
 
     /* Flush with right padding (shared with vox_stream_flush) */
-    vox_stream_flush(s);
+    int err = vox_stream_flush(s);
 
     s->finished = 1;
     vox_mel_finish(s->mel_ctx, 0);
@@ -1259,9 +1332,9 @@ int vox_stream_finish(vox_stream_t *s) {
                 (double)s->real_samples_fed / VOX_SAMPLE_RATE);
 
     /* Final pass after mel finalization */
-    stream_run_encoder(s);
+    if (stream_run_encoder(s) != 0) err = -1;
     stream_run_decoder(s);
-    return 0;
+    return err;
 }
 
 int vox_stream_get(vox_stream_t *s, const char **out_tokens, int max) {
@@ -1320,6 +1393,7 @@ void vox_stream_free(vox_stream_t *s) {
     vox_mel_free(s->mel_ctx);
     if (s->tokenizer) vox_tokenizer_free(s->tokenizer);
     free(s->adapter_buf);
+    free(s->silence_adapter);
     free(s->token_queue);
     free(s->logits);
     free(s->step_embed);
@@ -1401,78 +1475,10 @@ char *vox_transcribe_stdin(vox_ctx_t *ctx) {
         if (vox_verbose >= 2)
             fprintf(stderr, "Read %zu bytes from stdin\n", size);
 
-        if (size < 44 || memcmp(buf + 8, "WAVE", 4) != 0) {
-            fprintf(stderr, "Invalid WAV data on stdin\n");
-            free(buf);
-            return NULL;
-        }
-
-        int channels = 0, sample_rate = 0, bits_per_sample = 0, audio_format = 0;
-        const uint8_t *pcm_data = NULL;
-        int pcm_size = 0;
-        const uint8_t *p = buf + 12;
-        const uint8_t *end = buf + size;
-        while (p + 8 <= end) {
-            uint32_t chunk_size = (uint32_t)p[4] | ((uint32_t)p[5]<<8) |
-                                  ((uint32_t)p[6]<<16) | ((uint32_t)p[7]<<24);
-            if (p + 8 + chunk_size > end) break;
-            if (memcmp(p, "fmt ", 4) == 0 && chunk_size >= 16) {
-                audio_format = p[8] | (p[9]<<8);
-                channels = p[10] | (p[11]<<8);
-                sample_rate = (int)((uint32_t)p[12] | ((uint32_t)p[13]<<8) |
-                              ((uint32_t)p[14]<<16) | ((uint32_t)p[15]<<24));
-                bits_per_sample = p[22] | (p[23]<<8);
-            } else if (memcmp(p, "data", 4) == 0) {
-                pcm_data = p + 8;
-                pcm_size = (int)chunk_size;
-                if (pcm_data + pcm_size > end) pcm_size = (int)(end - pcm_data);
-            }
-            p += 8 + chunk_size;
-            if (chunk_size & 1) p++;
-        }
-
-        if (audio_format != 1 || bits_per_sample != 16 || !pcm_data || channels < 1) {
-            fprintf(stderr, "Unsupported WAV format on stdin\n");
-            free(buf);
-            return NULL;
-        }
-
-        int n_frames = pcm_size / (channels * 2);
-        float *samples = (float *)malloc((size_t)n_frames * sizeof(float));
-        if (!samples) { free(buf); return NULL; }
-        const int16_t *src = (const int16_t *)pcm_data;
-        for (int i = 0; i < n_frames; i++) {
-            if (channels == 1) {
-                samples[i] = src[i] / 32768.0f;
-            } else {
-                float sum = 0;
-                for (int c = 0; c < channels; c++) {
-                    int16_t val;
-                    memcpy(&val, &src[i * channels + c], sizeof(int16_t));
-                    sum += val;
-                }
-                samples[i] = (sum / channels) / 32768.0f;
-            }
-        }
+        int n_frames = 0;
+        float *samples = vox_parse_wav_buffer(buf, size, &n_frames);
         free(buf);
-
-        if (sample_rate != VOX_SAMPLE_RATE) {
-            int new_n = (int)((long long)n_frames * VOX_SAMPLE_RATE / sample_rate);
-            float *resampled = (float *)malloc((size_t)new_n * sizeof(float));
-            if (!resampled) { free(samples); return NULL; }
-            for (int i = 0; i < new_n; i++) {
-                float src_pos = (float)i * sample_rate / VOX_SAMPLE_RATE;
-                int idx = (int)src_pos;
-                float frac = src_pos - idx;
-                if (idx + 1 < n_frames)
-                    resampled[i] = samples[idx] * (1-frac) + samples[idx+1] * frac;
-                else
-                    resampled[i] = (idx < n_frames) ? samples[idx] : 0.0f;
-            }
-            free(samples);
-            samples = resampled;
-            n_frames = new_n;
-        }
+        if (!samples) return NULL;
 
         if (vox_verbose >= 1)
             fprintf(stderr, "Audio: %d samples (%.1f seconds)\n",
@@ -1592,7 +1598,7 @@ int vox_stream_flush(vox_stream_t *s) {
      * push out tokens that are behind the delay window. */
     int n_delay_tokens = s->ctx->delay_tokens;
     int align_pad = (int)((RAW_AUDIO_LENGTH_PER_TOK -
-        (s->real_samples_fed % RAW_AUDIO_LENGTH_PER_TOK)) % RAW_AUDIO_LENGTH_PER_TOK);
+        (s->stream_samples % RAW_AUDIO_LENGTH_PER_TOK)) % RAW_AUDIO_LENGTH_PER_TOK);
     int n_right_pad_tokens = (n_delay_tokens + 1) + OFFLINE_STREAMING_BUFFER_TOKENS;
     int right_pad = align_pad + n_right_pad_tokens * RAW_AUDIO_LENGTH_PER_TOK;
 
@@ -1604,14 +1610,15 @@ int vox_stream_flush(vox_stream_t *s) {
         vox_mel_feed(s->mel_ctx, zero_buf, chunk);
         remaining -= chunk;
     }
+    s->stream_samples += right_pad;
 
     /* Force encoder to process all buffered mel, then run decoder */
     int saved = s->min_new_mel;
     s->min_new_mel = 1;
-    stream_run_encoder(s);
+    int err = stream_run_encoder(s);
     stream_run_decoder(s);
     s->min_new_mel = saved;
-    return 0;
+    return err;
 }
 
 void vox_set_processing_interval(vox_stream_t *s, float seconds) {

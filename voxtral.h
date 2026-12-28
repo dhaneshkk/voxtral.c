@@ -23,6 +23,21 @@
 #define VOX_FRAME_RATE       12.5f
 #define VOX_LOG_MEL_MAX      1.5f
 
+#ifdef VOX_TINY_MODEL
+/* Same architecture with tiny layers, for tests/test_stream.c. */
+#define VOX_ENC_DIM          32
+#define VOX_ENC_LAYERS       2
+#define VOX_ENC_HEADS        4
+#define VOX_ENC_KV_HEADS     4
+#define VOX_ENC_HEAD_DIM     8
+#define VOX_ENC_HIDDEN       64
+#define VOX_DEC_DIM          48
+#define VOX_DEC_LAYERS       2
+#define VOX_DEC_HEADS        4
+#define VOX_DEC_KV_HEADS     2
+#define VOX_DEC_HEAD_DIM     8
+#define VOX_DEC_HIDDEN       64
+#else
 /* Audio encoder */
 #define VOX_ENC_DIM          1280
 #define VOX_ENC_LAYERS       32
@@ -30,11 +45,6 @@
 #define VOX_ENC_KV_HEADS     32
 #define VOX_ENC_HEAD_DIM     64
 #define VOX_ENC_HIDDEN       5120
-#define VOX_ENC_WINDOW       750
-#define VOX_ENC_NORM_EPS     1e-5f
-
-/* Downsampling */
-#define VOX_DOWNSAMPLE       4
 
 /* LLM decoder */
 #define VOX_DEC_DIM          3072
@@ -43,6 +53,12 @@
 #define VOX_DEC_KV_HEADS     8
 #define VOX_DEC_HEAD_DIM     128
 #define VOX_DEC_HIDDEN       9216
+#endif
+
+#define VOX_ENC_WINDOW       750
+#define VOX_ENC_MAX_CHUNK    256   /* max new positions per encoder pass */
+#define VOX_ENC_NORM_EPS     1e-5f
+#define VOX_DOWNSAMPLE       4     /* encoder positions per decoder token */
 #define VOX_DEC_WINDOW       8192
 #define VOX_DEC_NORM_EPS     1e-5f
 #define VOX_VOCAB_SIZE       131072
@@ -242,8 +258,9 @@ typedef struct vox_stream vox_stream_t;
 vox_stream_t *vox_stream_init(vox_ctx_t *ctx);
 
 /* Feed audio samples (mono float32, 16kHz, [-1,1]).
- * Runs encoder/decoder on available data and queues output tokens.
- * Returns 0 on success, -1 on error. */
+ * Runs encoder/decoder on available data and queues output tokens. Any amount
+ * of audio can be fed at once.
+ * Returns 0 on success, -1 on error (audio was lost, stream can't be trusted). */
 int vox_stream_feed(vox_stream_t *s, const float *samples, int n_samples);
 
 /* Signal end of audio. Triggers right-padding, final encoder chunks,
@@ -275,10 +292,13 @@ int vox_stream_get_alt(vox_stream_t *s, const char **out_tokens,
  * finish() always processes all remaining data regardless. */
 void vox_set_processing_interval(vox_stream_t *s, float seconds);
 
-/* Enable continuous (live) mode: auto-restart decoder on EOS, KV overflow,
- * or prolonged non-text decode streaks. Restarts are hard resets (no decoder
- * context carry-over). Without this, EOS ends decoding and KV grows unbounded
- * (fine for finite files). */
+/* Enable continuous (live) mode: also restart the decoder when its KV cache gets
+ * large enough to threaten real-time decoding, and reset the whole stream when
+ * the decoder stalls on non-text tokens.
+ *
+ * In both modes, if the decoder emits EOS before it has consumed all the real
+ * audio, it is restarted (without its past text context) at the first position
+ * not yet transcribed, so the rest of the audio is not lost. */
 void vox_stream_set_continuous(vox_stream_t *s, int enable);
 
 /* Force the encoder to process whatever audio is buffered, regardless of the

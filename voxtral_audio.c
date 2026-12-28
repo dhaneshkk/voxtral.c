@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <limits.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -42,7 +43,69 @@
 
 /* Read little-endian values from buffer */
 static uint16_t read_u16(const uint8_t *p) { return p[0] | (p[1] << 8); }
-static uint32_t read_u32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24); }
+static uint32_t read_u32(const uint8_t *p) { return p[0] | (p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+
+/* Largest sample rate accepted from a WAV header (bounds the resampler table). */
+#define MAX_SAMPLE_RATE 384000
+
+/* Zero crossings of the resampling sinc kept on each side of its center. */
+#define RESAMPLE_ZEROS 32
+
+static int gcd_int(int a, int b) {
+    while (b) { int t = a % b; a = b; b = t; }
+    return a;
+}
+
+/* Resample to 16kHz with a Hann-windowed sinc low-pass, so content above the
+ * lower of the two Nyquist frequencies is removed instead of aliasing.
+ * Source positions are computed with integers: a float position runs out of
+ * precision after a few minutes of audio. Returns NULL on error. */
+static float *resample_to_16k(const float *in, int n_in, int rate, int *n_out) {
+    int g = gcd_int(rate, SAMPLE_RATE);
+    int phases = SAMPLE_RATE / g; /* distinct fractional positions */
+    int64_t out_len = (int64_t)n_in * SAMPLE_RATE / rate;
+    if (out_len > INT_MAX) return NULL;
+
+    /* Cutoff, relative to the source Nyquist, slightly below the limit to leave
+     * room for the transition band. */
+    double cutoff = (rate > SAMPLE_RATE) ? (double)SAMPLE_RATE / rate : 1.0;
+    int half = (int)ceil(RESAMPLE_ZEROS / cutoff);
+    cutoff *= 0.95;
+    int taps = 2 * half + 1;
+
+    float *out = (float *)malloc((size_t)(out_len ? out_len : 1) * sizeof(float));
+    float *table = (float *)malloc((size_t)phases * taps * sizeof(float));
+    if (!out || !table) { free(out); free(table); return NULL; }
+
+    for (int ph = 0; ph < phases; ph++) {
+        float *h = table + (size_t)ph * taps;
+        double sum = 0;
+        for (int k = 0; k < taps; k++) {
+            double t = (k - half) - (double)ph / phases;
+            double x = M_PI * cutoff * t;
+            double sinc = (fabs(x) < 1e-9) ? 1.0 : sin(x) / x;
+            double w = (fabs(t) < half) ? 0.5 + 0.5 * cos(M_PI * t / half) : 0.0;
+            h[k] = (float)(sinc * w);
+            sum += h[k];
+        }
+        for (int k = 0; k < taps; k++) h[k] = (float)(h[k] / sum);
+    }
+
+    for (int64_t i = 0; i < out_len; i++) {
+        int64_t pos = i * rate;
+        int first = (int)(pos / SAMPLE_RATE) - half;
+        const float *h = table + (size_t)((pos % SAMPLE_RATE) / g) * taps;
+        int k0 = first < 0 ? -first : 0;
+        int k1 = (first > n_in - taps) ? n_in - first : taps;
+        float acc = 0.0f;
+        for (int k = k0; k < k1; k++) acc += h[k] * in[first + k];
+        out[i] = acc;
+    }
+
+    free(table);
+    *n_out = (int)out_len;
+    return out;
+}
 
 /* Parse WAV data from a buffer. Returns mono float32 samples at 16kHz.
  * The caller keeps ownership of data. Returns NULL on error. */
@@ -52,86 +115,73 @@ float *vox_parse_wav_buffer(const uint8_t *data, size_t file_size, int *out_n_sa
         return NULL;
     }
 
-    int channels = 0, sample_rate = 0, bits_per_sample = 0;
-    int audio_format = 0;
+    int channels = 0, bits_per_sample = 0, audio_format = 0;
+    uint32_t sample_rate = 0;
     const uint8_t *pcm_data = NULL;
-    int pcm_size = 0;
+    size_t pcm_size = 0;
 
-    const uint8_t *p = data + 12;
-    const uint8_t *end = data + file_size;
-
-    while (p + 8 <= end) {
+    size_t off = 12;
+    while (off + 8 <= file_size) {
+        const uint8_t *p = data + off;
+        size_t avail = file_size - off - 8;
         uint32_t chunk_size = read_u32(p + 4);
-        if (memcmp(p, "fmt ", 4) == 0 && chunk_size >= 16 && p + 8 + chunk_size <= end) {
+        if (memcmp(p, "data", 4) == 0) {
+            pcm_data = p + 8;
+            /* Piped ffmpeg can't seek back to fill in the size and leaves 0 or
+             * 0xFFFFFFFF: use the rest of the file. */
+            pcm_size = (chunk_size == 0 || chunk_size > avail) ? avail : chunk_size;
+            break; /* data is always last meaningful chunk */
+        }
+        if (chunk_size > avail) break;
+        if (memcmp(p, "fmt ", 4) == 0 && chunk_size >= 16) {
             audio_format = read_u16(p + 8);
             channels = read_u16(p + 10);
             sample_rate = read_u32(p + 12);
             bits_per_sample = read_u16(p + 22);
-        } else if (memcmp(p, "data", 4) == 0) {
-            pcm_data = p + 8;
-            pcm_size = chunk_size;
-            /* Piped ffmpeg writes 0xFFFFFFFF as data size (int -1); use rest of file */
-            if (pcm_size <= 0 || pcm_data + pcm_size > end)
-                pcm_size = (int)(end - pcm_data);
-            break; /* data is always last meaningful chunk */
         }
-        if (p + 8 + chunk_size > end) break;
-        p += 8 + chunk_size;
-        if (chunk_size & 1) p++;
+        off += 8 + (size_t)chunk_size + (chunk_size & 1);
     }
 
-    if (audio_format != 1 || bits_per_sample != 16 || pcm_data == NULL || channels < 1) {
-        fprintf(stderr, "parse_wav_buffer: unsupported format (need 16-bit PCM, got fmt=%d bits=%d)\n",
-                audio_format, bits_per_sample);
+    if (audio_format != 1 || bits_per_sample != 16 || pcm_data == NULL || channels < 1 ||
+        sample_rate < 1 || sample_rate > MAX_SAMPLE_RATE) {
+        fprintf(stderr, "parse_wav_buffer: unsupported format (need 16-bit PCM up to %d Hz, "
+                "got fmt=%d bits=%d channels=%d rate=%u)\n",
+                MAX_SAMPLE_RATE, audio_format, bits_per_sample, channels, sample_rate);
         return NULL;
     }
 
-    int n_frames = pcm_size / (channels * 2);
+    size_t frames = pcm_size / ((size_t)channels * 2);
+    if (frames > INT_MAX) {
+        fprintf(stderr, "parse_wav_buffer: file too long\n");
+        return NULL;
+    }
+    int n_frames = (int)frames;
 
-    float *samples = (float *)malloc(n_frames * sizeof(float));
+    float *samples = (float *)malloc((frames ? frames : 1) * sizeof(float));
     if (!samples) return NULL;
 
-    const int16_t *src = (const int16_t *)pcm_data;
+    const uint8_t *src = pcm_data;
     for (int i = 0; i < n_frames; i++) {
-        if (channels == 1) {
-            samples[i] = src[i] / 32768.0f;
-        } else {
-            float sum = 0;
-            for (int c = 0; c < channels; c++) {
-                int16_t val;
-                memcpy(&val, &src[i * channels + c], sizeof(int16_t));
-                sum += val;
-            }
-            samples[i] = (sum / channels) / 32768.0f;
+        float sum = 0;
+        for (int c = 0; c < channels; c++, src += 2) {
+            int16_t val;
+            memcpy(&val, src, sizeof(val));
+            sum += val;
         }
+        samples[i] = (sum / channels) / 32768.0f;
     }
 
-    /* Resample to 16kHz if needed */
     if (sample_rate != SAMPLE_RATE) {
-        int new_n = (int)((long long)n_frames * SAMPLE_RATE / sample_rate);
-        float *resampled = (float *)malloc(new_n * sizeof(float));
+        float *resampled = resample_to_16k(samples, n_frames, (int)sample_rate, &n_frames);
+        free(samples);
         if (!resampled) {
-            free(samples);
+            fprintf(stderr, "parse_wav_buffer: resampling failed\n");
             return NULL;
         }
-
-        for (int i = 0; i < new_n; i++) {
-            float src_pos = (float)i * sample_rate / SAMPLE_RATE;
-            int idx = (int)src_pos;
-            float frac = src_pos - idx;
-            if (idx + 1 < n_frames) {
-                resampled[i] = samples[idx] * (1.0f - frac) + samples[idx + 1] * frac;
-            } else {
-                resampled[i] = (idx < n_frames) ? samples[idx] : 0.0f;
-            }
-        }
-
-        free(samples);
         samples = resampled;
-        n_frames = new_n;
 
         if (vox_verbose_audio) {
-            fprintf(stderr, "  Resampled %d -> %d Hz (%d samples)\n",
+            fprintf(stderr, "  Resampled %u -> %d Hz (%d samples)\n",
                     sample_rate, SAMPLE_RATE, n_frames);
         }
     }
@@ -548,8 +598,7 @@ vox_mel_ctx_t *vox_mel_ctx_init(int left_pad_samples) {
     ctx->samples_cap = ctx->left_pad + 16000; /* room for ~1s of audio */
     ctx->samples = (float *)calloc((size_t)ctx->samples_cap, sizeof(float));
     if (!ctx->samples) {
-        free(ctx->mel_filters);
-        free(ctx);
+        vox_mel_free(ctx);
         return NULL;
     }
     ctx->n_samples = ctx->left_pad; /* starts with zeros */

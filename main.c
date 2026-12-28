@@ -103,6 +103,13 @@ static void drain_tokens(vox_stream_t *s) {
     }
 }
 
+/* Set if the engine reported an error: part of the audio was not transcribed. */
+static int stream_failed = 0;
+
+static void feed(vox_stream_t *s, const float *samples, int n_samples) {
+    if (vox_stream_feed(s, samples, n_samples) != 0) stream_failed = 1;
+}
+
 /* Feed audio in chunks, printing tokens as they become available.
  * feed_chunk controls granularity: smaller = more responsive token output. */
 static int feed_chunk = DEFAULT_FEED_CHUNK;
@@ -111,7 +118,7 @@ static void feed_and_drain(vox_stream_t *s, const float *samples, int n_samples)
     while (off < n_samples) {
         int chunk = n_samples - off;
         if (chunk > feed_chunk) chunk = feed_chunk;
-        vox_stream_feed(s, samples + off, chunk);
+        feed(s, samples + off, chunk);
         off += chunk;
         drain_tokens(s);
     }
@@ -271,14 +278,14 @@ int main(int argc, char **argv) {
                     /* Voice detected */
                     if (was_skipping)
                         was_skipping = 0;
-                    vox_stream_feed(s, mic_buf + off, MIC_WINDOW);
+                    feed(s, mic_buf + off, MIC_WINDOW);
                     silence_count = 0;
                 } else {
                     /* Silence detected */
                     silence_count++;
                     if (silence_count <= SILENCE_PASS) {
                         /* Short silence: pass through (natural word gap) */
-                        vox_stream_feed(s, mic_buf + off, MIC_WINDOW);
+                        feed(s, mic_buf + off, MIC_WINDOW);
                     } else if (!was_skipping) {
                         /* Entering silence: flush buffered audio */
                         was_skipping = 1;
@@ -290,7 +297,7 @@ int main(int argc, char **argv) {
 
             /* Feed any remaining samples (< 1 window) */
             if (off < n)
-                vox_stream_feed(s, mic_buf + off, n - off);
+                feed(s, mic_buf + off, n - off);
 
             drain_tokens(s);
         }
@@ -361,7 +368,7 @@ int main(int argc, char **argv) {
             float fbuf[2048];
             for (size_t i = 0; i < pcm_frames; i++)
                 fbuf[i] = src[i] / 32768.0f;
-            vox_stream_feed(s, fbuf, (int)pcm_frames);
+            feed(s, fbuf, (int)pcm_frames);
             drain_tokens(s);
         }
 
@@ -373,7 +380,7 @@ int main(int argc, char **argv) {
             if (nread == 0) break;
             for (size_t i = 0; i < nread; i++)
                 fbuf[i] = raw_buf[i] / 32768.0f;
-            vox_stream_feed(s, fbuf, (int)nread);
+            feed(s, fbuf, (int)nread);
             drain_tokens(s);
         }
     } else {
@@ -394,7 +401,7 @@ int main(int argc, char **argv) {
         free(samples);
     }
 
-    vox_stream_finish(s);
+    if (vox_stream_finish(s) != 0) stream_failed = 1;
     drain_tokens(s);
     fputs("\n", stdout);
     fflush(stdout);
@@ -404,5 +411,5 @@ int main(int argc, char **argv) {
 #ifdef USE_METAL
     vox_metal_shutdown();
 #endif
-    return 0;
+    return stream_failed;
 }

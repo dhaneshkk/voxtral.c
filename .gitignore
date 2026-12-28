@@ -4,3 +4,5 @@ voxtral-model/
 pyenv*/
 misc/
 *.o
+tests/test_stream
+tests/test_audio
