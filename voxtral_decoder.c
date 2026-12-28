@@ -434,8 +434,8 @@ void vox_decoder_prefill(vox_ctx_t *ctx, const float *input_embeds, int seq_len)
 
     /* GPU monolithic prefill: all 26 layers in one command buffer */
 #ifdef USE_METAL
-    if (vox_metal_available()) {
-        vox_metal_decoder_prefill_step(ctx, x, seq_len, rope_freqs);
+    if (vox_metal_available() &&
+        vox_metal_decoder_prefill_step(ctx, x, seq_len, rope_freqs) == 0) {
         free(x); free(x_norm); free(q); free(k); free(v);
         free(attn_out); free(proj_out); free(ffn_out);
         free(positions); free(rope_freqs);
@@ -627,7 +627,7 @@ int vox_decoder_forward(vox_ctx_t *ctx, const float *input_embeds, float *logits
         vox_metal_decoder_end();
         if (token >= 0) return token;
 
-        /* full_step returned -1 (shared KV cache not available).
+        /* full_step returned -1 (GPU error or shared KV cache not available).
          * Fall through to CPU path. */
     }
 #endif

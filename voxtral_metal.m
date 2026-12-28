@@ -2434,6 +2434,18 @@ static id<MTLBuffer> find_shared_buffer(void *ptr) {
     return nil;
 }
 
+/* Wait for a command buffer. If it failed (out of memory, GPU timeout, ...) the
+ * content of its output buffers is garbage and must not be used.
+ * Returns 0 on success, -1 on error. */
+static int commit_and_wait(id<MTLCommandBuffer> cmdBuffer, const char *what) {
+    [cmdBuffer commit];
+    [cmdBuffer waitUntilCompleted];
+    if (cmdBuffer.status == MTLCommandBufferStatusCompleted) return 0;
+    fprintf(stderr, "metal: %s failed: %s\n", what, cmdBuffer.error ?
+            [[cmdBuffer.error localizedDescription] UTF8String] : "unknown error");
+    return -1;
+}
+
 /* ========================================================================
  * Monolithic Decoder Step: all 26 layers + logits in ONE command buffer
  * ======================================================================== */
@@ -2688,11 +2700,10 @@ int vox_metal_decoder_full_step(void *ctx_ptr, const float *rope_freqs, float *l
             }
         }
 
-        [cmdBuffer commit];
-        [cmdBuffer waitUntilCompleted];
+        int err = commit_and_wait(cmdBuffer, "decoder step");
 
-        result = ((int *)[bufArgmax contents])[0];
-        if (logits_out)
+        result = err ? -1 : ((int *)[bufArgmax contents])[0];
+        if (!err && logits_out)
             memcpy(logits_out, [bufLogits contents], (size_t)VOX_VOCAB_SIZE * sizeof(float));
 
         pool_release_buffer(bufXnorm);
@@ -2706,7 +2717,7 @@ int vox_metal_decoder_full_step(void *ctx_ptr, const float *rope_freqs, float *l
         pool_release_buffer(bufRope);
     }
 
-    ctx->kv_cache_len = pos + 1;
+    if (result >= 0) ctx->kv_cache_len = pos + 1;
     return result;
 }
 
@@ -2743,6 +2754,7 @@ int vox_metal_encoder_full_step(void *ctx_ptr, float *x, int new_len,
         !g_encoder_attention_qstrided_pipeline)
         return -1;
 
+    int err = 0;
     @autoreleasepool {
         /* Scratch buffers — reused across all 32 layers */
         int qkv_merged = qkv_dim + kv_dim + kv_dim; /* 6144 for merged QKV output */
@@ -3168,8 +3180,7 @@ int vox_metal_encoder_full_step(void *ctx_ptr, float *x, int new_len,
         }
 
         uint64_t enc_t1 = mach_absolute_time();
-        [cmdBuffer commit];
-        [cmdBuffer waitUntilCompleted];
+        err = commit_and_wait(cmdBuffer, "encoder step");
         uint64_t enc_t2 = mach_absolute_time();
 
         if (vox_verbose >= 2) {
@@ -3182,7 +3193,8 @@ int vox_metal_encoder_full_step(void *ctx_ptr, float *x, int new_len,
         }
 
         /* Download result (from bufXnorm since final norm wrote there) */
-        memcpy(x, [bufXnorm contents], (size_t)M * dim * sizeof(float));
+        if (!err)
+            memcpy(x, [bufXnorm contents], (size_t)M * dim * sizeof(float));
 
         pool_release_buffer(bufX);
         pool_release_buffer(bufXnorm);
@@ -3194,16 +3206,16 @@ int vox_metal_encoder_full_step(void *ctx_ptr, float *x, int new_len,
         pool_release_buffer(bufRope);
     }
 
-    return 0;
+    return err;
 }
 
 /* ========================================================================
  * Monolithic Decoder Prefill: all 26 layers in ONE command buffer (M>1)
  * ======================================================================== */
 
-void vox_metal_decoder_prefill_step(void *ctx_ptr, float *x, int seq_len,
-                                      const float *rope_freqs) {
-    if (!g_initialized || !g_shaders_initialized) return;
+int vox_metal_decoder_prefill_step(void *ctx_ptr, float *x, int seq_len,
+                                    const float *rope_freqs) {
+    if (!g_initialized || !g_shaders_initialized) return -1;
 
     vox_ctx_t *ctx = (vox_ctx_t *)ctx_ptr;
     vox_decoder_t *dec = &ctx->decoder;
@@ -3228,15 +3240,16 @@ void vox_metal_decoder_prefill_step(void *ctx_ptr, float *x, int seq_len,
     void *kv_v_ptr = kv_fp16 ? (void *)ctx->kv_cache_v_f16 : (void *)ctx->kv_cache_v;
     id<MTLBuffer> gpu_kv_k = find_shared_buffer(kv_k_ptr);
     id<MTLBuffer> gpu_kv_v = find_shared_buffer(kv_v_ptr);
-    if (!gpu_kv_k || !gpu_kv_v) return;
+    if (!gpu_kv_k || !gpu_kv_v) return -1;
     if (!g_batched_rope_apply_strided_pipeline ||
         !g_batched_kv_cache_copy_strided_pipeline ||
         !g_encoder_attention_qstrided_pipeline)
-        return;
+        return -1;
     if (kv_fp16 && (!g_batched_kv_cache_copy_strided_f16_pipeline ||
                     !g_encoder_attention_kv_f16_qstrided_pipeline))
-        return;
+        return -1;
 
+    int err = 0;
     @autoreleasepool {
         /* Scratch buffers */
         int qkv_merged = q_dim + kv_dim + kv_dim;  /* 6144 */
@@ -3265,7 +3278,7 @@ void vox_metal_decoder_prefill_step(void *ctx_ptr, float *x, int seq_len,
             pool_release_buffer(bufGate);
             pool_release_buffer(bufFfnOut);
             pool_release_buffer(bufRope);
-            return;
+            return -1;
         }
 
         id<MTLCommandBuffer> cmdBuffer = [g_queue commandBuffer];
@@ -3591,11 +3604,11 @@ void vox_metal_decoder_prefill_step(void *ctx_ptr, float *x, int seq_len,
             }
         } /* end 26 layers */
 
-        [cmdBuffer commit];
-        [cmdBuffer waitUntilCompleted];
+        err = commit_and_wait(cmdBuffer, "decoder prefill");
 
         /* Download result */
-        memcpy(x, [bufX contents], (size_t)M * dim * sizeof(float));
+        if (!err)
+            memcpy(x, [bufX contents], (size_t)M * dim * sizeof(float));
 
         pool_release_buffer(bufX);
         pool_release_buffer(bufXnorm);
@@ -3608,7 +3621,8 @@ void vox_metal_decoder_prefill_step(void *ctx_ptr, float *x, int seq_len,
     }
 
     /* Update KV cache length */
-    ctx->kv_cache_len = start_pos + seq_len;
+    if (!err) ctx->kv_cache_len = start_pos + seq_len;
+    return err;
 }
 
 /* ========================================================================
